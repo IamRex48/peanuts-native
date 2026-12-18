@@ -1,0 +1,64 @@
+name: Build experimental Smash ARM64
+on:
+  push:
+    branches: [smash-mods-experimental]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: smash-experimental-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+          python3 -m pip install -r .github/requirements/lint.txt
+          sdk="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
+          manager="$(command -v sdkmanager || true)"
+          if [ -z "$manager" ]; then manager="$sdk/cmdline-tools/latest/bin/sdkmanager"; fi
+          test -x "$manager"
+          "$manager" --sdk_root="$sdk" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" "cmake;3.22.1"
+          echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          printf 'sdk.dir=%s\n' "$sdk" > android/app/local.properties
+          cmake --version
+          ninja --version
+      - name: Prepare native on-device packer
+        shell: bash
+        run: |
+          set -euo pipefail
+          zsh android/ondevice/build.sh "$RUNNER_TEMP/peanuts-stage"
+      - name: Build Smash-only app, separate package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd android/app
+          ./gradlew --no-daemon -PnxApp=peanuts -PnxAppId=peanutssmash -PnxGames=01006A800016E000 -PnxKits=bundled -PnxModKits=false -PnxPackStage="$RUNNER_TEMP/peanuts-stage/stage" '-PnxLabel=Peanuts Smash Experimental' apk
+          ls -lh out/*.apk
+          cp out/nxnative-android-peanuts.apk "$RUNNER_TEMP/peanuts-smash-experimental.apk"
+          shasum -a 256 "$RUNNER_TEMP/peanuts-smash-experimental.apk" > "$RUNNER_TEMP/peanuts-smash-experimental.apk.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: peanuts-smash-experimental-arm64
+          path: |
+            ${{ runner.temp }}/peanuts-smash-experimental.apk
+            ${{ runner.temp }}/peanuts-smash-experimental.apk.sha256
+          if-no-files-found: error

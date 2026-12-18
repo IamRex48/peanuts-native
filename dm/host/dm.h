@@ -121,6 +121,9 @@ module_t *module_of(const void *p);
 extern int g_hook_pack;
 extern uint8_t *g_rtld;   // the stand-in rtld's three pages before main (code, read-only, data; RTLD_PAGE bytes each), or NULL
 #define RTLD_PAGE 0x4000
+// Experimental inline-hook space, immediately before stand-in rtld (only hook packs).
+#define DM_HOOK_JIT_NEAR_SIZE (8u * 1024u * 1024u)
+extern uint8_t *g_jit_near;
 // The hook guard: what a writable view changed in main's text [off, off + n), against the rewriter's tables; writes back the hooks it refuses and returns their words (hle_hooks.c)
 int dm_hook_guard(const module_t *m, uint64_t off, uint8_t *view, const uint8_t *before, size_t n);
 void svc_hook_views_check(void);   // the guard over the views of main still mapped (hle_svc.c), after each module's init

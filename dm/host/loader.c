@@ -831,8 +831,8 @@ static void arena_reserve(module_t *mods, int n, const char *dir) {
     // PEANUTS: 1 MiB more after the last module, for a companion's helper code (dm_module_arena_tail): with the modules back to back and other mappings
     // on both sides of the arena, no other page within a branch's reach of main is free (Pokemon Sword: main first, three modules after it)
     // PEANUTS: a run with a hook module: the arena is a memfd, so code can get a second, writable view (svcMapProcessMemory), and the stand-in rtld comes first
-    uint8_t *a = g_hook_pack ? plat_mem_reserve_shared(3 * RTLD_PAGE + total + ARENA_TAIL) : NULL;
-    if (a) { g_arena_shared = 1; rtld_standin(a); a += 3 * RTLD_PAGE; }
+    uint8_t *a = g_hook_pack ? plat_mem_reserve_shared(DM_HOOK_JIT_NEAR_SIZE + 3 * RTLD_PAGE + total + ARENA_TAIL) : NULL;
+    if (a) { g_arena_shared = 1; g_jit_near = a; a += DM_HOOK_JIT_NEAR_SIZE; rtld_standin(a); a += 3 * RTLD_PAGE; }
     else {   // PEANUTS: no shared memory: the old private arena
         if (g_hook_pack) { g_hook_pack = 0; LOG("[RED] no shared memory for the hook module (memfd or its executable mapping refused): the run goes on as a run without one, and its hooks do not take effect"); }
         a = mmap(NULL, total + ARENA_TAIL, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);

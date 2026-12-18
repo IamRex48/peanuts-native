@@ -1,5 +1,8 @@
 // Horizon kernel system calls (triggered by the SDK runtime once the SDK is loaded). Only what the P1 boot chain needs is implemented: memory layout + heap + query + debug output + timing.
 // Register convention: inputs w1.. / outputs w0=Result, x1=value (GetInfo / SetHeapSize), consistent with the public Horizon ABI.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "dm.h"
 #include <sys/mman.h>
 #include "plat/plat_guestmap.h"
@@ -204,6 +207,33 @@ static void map_add(uint64_t b, uint64_t n, uint64_t src, uint32_t st) {   // ca
 static void map_del(int i) { g_map[i] = g_map[--g_nmap]; }   // caller holds g_map_lock
 // PEANUTS: writable views of module code the process made of itself (svcMapProcessMemory in a run with a hook module, process_view below: exlaunch's hooks and JIT pools), under
 // g_map_lock. before: the bytes of main's text the view covers (blen of them) as they were, for the hook guard (svc_hook_views_check, unmap); NULL for another module
+
+#define MAX_JIT 64
+typedef struct { uint64_t src, size, rw, rx; int fd; uint32_t handle; unsigned rx_perm; int process; } jit_memory_t;
+static jit_memory_t g_jit[MAX_JIT];
+static uint32_t g_jit_serial;
+uint8_t *g_jit_near;
+static int jit_hits_dst(uint64_t a, uint64_t n) {
+    for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src) {
+        const jit_memory_t *j = &g_jit[i];
+        if ((j->rw && a < j->rw + j->size && j->rw < a + n) ||
+            (j->rx && a < j->rx + j->size && j->rx < a + n)) return 1;
+    }
+    return 0;
+}
+static int jit_query(uint64_t a, uint64_t *base, uint64_t *size, uint64_t *state, uint64_t *perm) {
+    for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src) {
+        const jit_memory_t *j = &g_jit[i];
+        if (j->rw && a >= j->rw && a - j->rw < j->size) {
+            *base = j->rw; *size = j->size; *state = 0x15; *perm = 3; return 1;
+        }
+        if (j->rx && a >= j->rx && a - j->rx < j->size) {
+            *base = j->rx; *size = j->size; *state = j->process ? 8 : 0x14; *perm = j->rx_perm; return 1;
+        }
+    }
+    return 0;
+}
+
 #define MAX_PMAP 64
 static struct { uint64_t dst, size, src; uint8_t *before; size_t blen; } g_pmap[MAX_PMAP];
 static int g_npmap;
@@ -358,6 +388,7 @@ static uint32_t map_arguments(uint64_t dst, uint64_t src, uint64_t size) {
     return memory_contains((uintptr_t)g_stack, g_stack_cap, dst, size) ? 0 : 0xDC01;
 }
 static int map_source_busy(uint64_t addr, uint64_t size) { // g_map_lock held; nonwrapping ranges
+    for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src && addr < g_jit[i].src + g_jit[i].size && g_jit[i].src < addr + size) return 1;
     for (int i = 0; i < g_nmap; ++i)
         if (addr < g_map[i].src + g_map[i].size && g_map[i].src < addr + size) return 1;
     return 0;
@@ -419,6 +450,18 @@ static void map_source_query(uint64_t addr, uint64_t *base, uint64_t *size, uint
             if (src > lower) lower = src;
             if (end - lo < upper) upper = end - lo;
             *attr = 1; *perm = 0; // Locked / IsBorrowed, not PermissionLocked (bit 4)
+        } else if (end <= addr && end > lower) lower = end;
+        else if (src > addr && src - lo < upper) upper = src - lo;
+        remaining = upper - (lower - lo); lo = lower;
+    }
+    // Code-memory sources are logically borrowed just as stack sources are.
+    for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src) {
+        uint64_t src = g_jit[i].src, end = src + g_jit[i].size;
+        uint64_t lower = lo, upper = remaining;
+        if (addr >= src && addr < end) {
+            if (src > lower) lower = src;
+            if (end - lo < upper) upper = end - lo;
+            *attr = 1; *perm = 0;
         } else if (end <= addr && end > lower) lower = end;
         else if (src > addr && src - lo < upper) upper = src - lo;
         remaining = upper - (lower - lo); lo = lower;
@@ -609,6 +652,7 @@ static void span_edge(uint64_t addr, uint64_t *lo, uint64_t *hi, uint64_t b, uin
 static void host_free_span(uint64_t addr, uint64_t *base, uint64_t *size, uint64_t stack, uint64_t stack_size) {
     uint64_t lo = 0, hi = 0;
     span_edge(addr, &lo, &hi, (uintptr_t)g_as, g_reserve);
+    if (g_jit_near) span_edge(addr, &lo, &hi, (uintptr_t)g_jit_near, DM_HOOK_JIT_NEAR_SIZE);
     span_edge(addr, &lo, &hi, stack, stack_size);
     if (g_rtld) span_edge(addr, &lo, &hi, (uintptr_t)g_rtld, 3 * RTLD_PAGE);
     for (int i = 0; i < g_nmod; i++) {
@@ -633,6 +677,145 @@ static int view_hits_live(uint64_t dst, uint64_t size) {
     if (g_rtld && dst < (uint64_t)(uintptr_t)g_rtld + 3 * RTLD_PAGE && (uint64_t)(uintptr_t)g_rtld < e) return 1;
     return 0;
 }
+
+// Experimental guest code memory for hook packs (Skyline/Ozone). Only the
+// reserved guest block and the loader's near-code reservation may be replaced.
+// The backing file belongs to this process; there is never a writable-executable
+// view. As with MapMemory, the original allocation is logically borrowed until
+// it is returned; keeping its host mapping avoids replacing Vulkan-backed RAM.
+static uint32_t jit_prepare(uint64_t src, uint64_t size, int process, int *slot) {
+    uint64_t pg = (uint64_t)getpagesize();
+    if (src & 0xfff) return 0xCC01;
+    if (!size || (size & 0xfff)) return 0xCA01;
+    if ((src | size) & (pg - 1) || size > 32 * UINT64_C(1024) * 1024 || size > UINT64_MAX - src) return 0xD401;
+    module_t *m = module_of((void *)(uintptr_t)src);
+    if (!(memory_contains((uintptr_t)g_heap, g_heap_cur, src, size) ||
+          memory_contains((uintptr_t)g_alias, g_alias_cap, src, size) ||
+          (m && m->hook && !m->nro)) || !map_source_backed(src, size) ||
+        map_source_busy(src, size)) return 0xD401;
+    int i;
+    for (i = 0; i < MAX_JIT && g_jit[i].src; ++i) {}
+    if (i == MAX_JIT) return 0xCE01;
+    int fd = memfd_create("peanuts guest code", MFD_CLOEXEC);
+    if (fd < 0) return 0xD001;
+    void *p = ftruncate(fd, (off_t)size) ? MAP_FAILED : mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) { close(fd); return 0xD001; }
+    memcpy(p, (void *)(uintptr_t)src, size);
+    munmap(p, size);
+    // Distinct from the host's thread/event handle range. Never reuse a handle
+    // until the serial wraps, so stale handles cannot select the next object.
+    uint32_t h = process ? 0 : 0x30000000u | (++g_jit_serial & 0x0fffffffu);
+    g_jit[i] = (jit_memory_t){.src=src, .size=size, .fd=fd, .handle=h, .process=process};
+    *slot = i;
+    return 0;
+}
+static int jit_dst_allowed(uint64_t dst, uint64_t size) {
+    if (size > UINT64_MAX - dst) return 0;
+    if (!memory_contains((uintptr_t)g_as, (uint64_t)(g_alias - g_as), dst, size) &&
+        !memory_contains((uintptr_t)g_stack, g_stack_cap, dst, size) &&
+        !(g_jit_near && memory_contains((uintptr_t)g_jit_near, DM_HOOK_JIT_NEAR_SIZE, dst, size))) return 0;
+    if (view_hits_live(dst, size) || map_find(dst, size) || pmap_find(dst, size) || jit_hits_dst(dst, size)) return 0;
+    return 1;
+}
+static uint32_t jit_map(jit_memory_t *j, uint64_t dst, uint64_t size, unsigned perm, int slave) {
+    uint64_t pg = (uint64_t)getpagesize();
+    if (dst & 0xfff) return 0xCC01;
+    if (!size || (size & 0xfff)) return 0xCA01;
+    if (size != j->size || ((dst | size) & (pg - 1))) return 0xD401;
+    uint64_t *view = slave ? &j->rx : &j->rw;
+    if (*view || !jit_dst_allowed(dst, size)) return 0xD401;
+    int prot = (perm & 1 ? PROT_READ : 0) | (perm & 2 ? PROT_WRITE : 0) | (perm & 4 ? PROT_EXEC : 0);
+    if (mmap((void *)(uintptr_t)dst, size, prot, MAP_SHARED | MAP_FIXED, j->fd, 0) == MAP_FAILED) return 0xD401;
+    *view = dst;
+    if (slave) j->rx_perm = perm;
+    if (perm & 4) plat_icache_invalidate((void *)(uintptr_t)dst, size);
+    return 0;
+}
+static uint32_t jit_unmap(jit_memory_t *j, uint64_t dst, uint64_t size, int slave) {
+    uint64_t *view = slave ? &j->rx : &j->rw;
+    if (!*view || *view != dst || size != j->size) return 0xD401;
+    (void)guest_release(dst, dst + size);
+    *view = 0;
+    if (slave) j->rx_perm = 0;
+    return 0;
+}
+static uint32_t jit_retire(jit_memory_t *j) {
+    if (j->rw || j->rx) return 0xD401;
+    void *p = mmap(NULL, j->size, PROT_READ, MAP_SHARED, j->fd, 0);
+    if (p == MAP_FAILED) return 0xD001;
+    dm_guest_write_prepare((void *)(uintptr_t)j->src, j->size);
+    memcpy((void *)(uintptr_t)j->src, p, j->size);
+    munmap(p, j->size);
+    close(j->fd); memset(j, 0, sizeof *j);
+    return 0;
+}
+static int jit_dispatch(int num, uint64_t *r) {
+    if (!g_hook_pack) return 0;
+    if (num == 0x16 && ((uint32_t)r[0] & 0xf0000000u) != 0x30000000u) return 0;
+    if (num != 0x4b && num != 0x4c && num != 0x77 && num != 0x78 && num != 0x16 && num != 0x73) return 0;
+    uint32_t res = 0xD401;
+    int i;
+    pthread_mutex_lock(&g_map_lock);
+    if (num == 0x4b) {  // CreateCodeMemory(out*, src, size); handle in x1.
+        res = jit_prepare(r[1], r[2], 0, &i);
+        if (!res) r[1] = g_jit[i].handle;
+        else r[1] = 0;
+    } else if (num == 0x4c || num == 0x16) {
+        uint32_t h = (uint32_t)r[0];
+        for (i = 0; i < MAX_JIT && (!g_jit[i].src || g_jit[i].process || g_jit[i].handle != h); ++i) {}
+        if (i == MAX_JIT) res = 0xE401;
+        else {
+            jit_memory_t *j = &g_jit[i];
+            if (num == 0x16) res = jit_retire(j);
+            else if (r[1] > 3) res = 0xF001;  // invalid operation: libnx probes this
+            else if (r[1] == 0 && r[4] == 3) res = jit_map(j, r[2], r[3], 3, 0);
+            else if (r[1] == 1 && (r[4] == 1 || r[4] == 5)) res = jit_map(j, r[2], r[3], (unsigned)r[4], 1);
+            else if (r[1] == 2 && !r[4]) res = jit_unmap(j, r[2], r[3], 0);
+            else if (r[1] == 3 && !r[4]) res = jit_unmap(j, r[2], r[3], 1);
+            else res = 0xD801;
+        }
+    } else if (num == 0x77 || num == 0x78) { // MapProcessCodeMemory / UnmapProcessCodeMemory
+        if ((uint32_t)r[0] != 0xFFFF8001u) res = 0xE401;
+        else if (num == 0x77) {
+            res = jit_prepare(r[2], r[3], 1, &i);
+            if (!res) {
+                res = jit_map(&g_jit[i], r[1], r[3], 0, 1);
+                if (res) { close(g_jit[i].fd); memset(&g_jit[i], 0, sizeof g_jit[i]); }
+            }
+        } else {
+            for (i = 0; i < MAX_JIT && (!g_jit[i].src || !g_jit[i].process || g_jit[i].src != r[2] ||
+                                      g_jit[i].rx != r[1] || g_jit[i].size != r[3]); ++i) {}
+            if (i < MAX_JIT) {
+                res = jit_unmap(&g_jit[i], r[1], r[3], 1);
+                if (!res) res = jit_retire(&g_jit[i]);
+            }
+        }
+    } else { // SetProcessMemoryPermission: only our exact process-code view
+        for (i = 0; i < MAX_JIT && (!g_jit[i].src || !g_jit[i].process || g_jit[i].rx != r[1]); ++i) {}
+        if (i == MAX_JIT) { pthread_mutex_unlock(&g_map_lock); return 0; }  // existing module permission handler
+        if ((uint32_t)r[0] != 0xFFFF8001u) res = 0xE401;
+        else if (g_jit[i].size != r[2]) res = 0xD401;
+        else if (r[3] != 0 && r[3] != 1 && r[3] != 3 && r[3] != 5) res = 0xD801;
+        else {
+            unsigned perm = (unsigned)r[3];
+            int prot = (perm & 1 ? PROT_READ : 0) | (perm & 2 ? PROT_WRITE : 0) | (perm & 4 ? PROT_EXEC : 0);
+            if (!mprotect((void *)(uintptr_t)r[1], r[2], prot)) {
+                g_jit[i].rx_perm = perm;
+                if (perm & 4) plat_icache_invalidate((void *)(uintptr_t)r[1], r[2]);
+                res = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_map_lock);
+    if (res && (res != 0xF001 || num != 0x4c)) {
+        static _Atomic int nred; if (atomic_fetch_add(&nred, 1) < 32) LOG("[RED] guest code memory SVC %#x refused: %#x", num, res);
+    } else if (!res) {
+        static _Atomic int nlog; if (g_flag.svc || atomic_fetch_add(&nlog, 1) < 32) LOG("guest code memory SVC %#x OK", num);
+    }
+    r[0] = res;
+    return 1;
+}
+
 static uint32_t process_view(int num, uint64_t *regs) {
     uint64_t dst = regs[0], src = regs[2], size = regs[3], pg = (uint64_t)getpagesize();
     if ((uint32_t)regs[1] != 0xFFFF8001) return 0xE401;   // InvalidHandle: the host is one process (GetInfo 65001 hands out the pseudo handle)
@@ -644,7 +827,7 @@ static uint32_t process_view(int num, uint64_t *regs) {
     pthread_mutex_lock(&g_map_lock);
     if (num == 0x74) {
         if (!memory_contains((uintptr_t)g_as, (uint64_t)(g_alias - g_as), dst, size) && !memory_contains((uintptr_t)g_stack, g_stack_cap, dst, size)) r = 0xDC01;
-        else if (map_find(dst, size) || pmap_find(dst, size)) r = 0xD401;
+        else if (map_find(dst, size) || pmap_find(dst, size) || jit_hits_dst(dst, size)) r = 0xD401;
         else if (view_hits_live(dst, size)) { r = 0xD401; snprintf(why, sizeof why, "the destination overlaps the guest heap, a module or the stand-in rtld"); }   // MAP_FIXED would replace live pages
         else if (g_npmap == MAX_PMAP) { r = 0xCE01; snprintf(why, sizeof why, "%d views already", MAX_PMAP); }
         else if ((dst | src | size) & (pg - 1)) { r = 0xD401; snprintf(why, sizeof why, "host pages are %#llx bytes and exlaunch's 4 KiB views cannot be mapped: hook modules need a 4 KiB-page device", (unsigned long long)pg); }
@@ -717,6 +900,7 @@ int svc_thread(int num, uint64_t *regs);   // hle_thread.c: thread and synchroni
 uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
     { void hlecount_svc(int); hlecount_svc(num); }   // DM_HLECOUNT: svc counts by number
     mem_init();
+    if (jit_dispatch(num, regs)) return 0;
     if (svc_thread(num, regs)) return regs[0];
     switch (num) {
     case 0x01: {  // SetHeapSize(out_addr*, size)  → x1 = heap base
@@ -763,7 +947,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         if (result) { regs[0] = result; return 0; }
         pthread_mutex_lock(&g_map_lock);
         char why[200] = "";
-        if (map_find(dst, size) || pmap_find(dst, size)) { result = 0xD401; snprintf(why, sizeof why, "the destination is mapped already"); }   // PEANUTS: or a view of code
+        if (map_find(dst, size) || pmap_find(dst, size) || jit_hits_dst(dst, size)) { result = 0xD401; snprintf(why, sizeof why, "the destination is mapped already"); }   // PEANUTS: or a view of code
         else if (map_source_busy(src, size)) { result = 0xD401; snprintf(why, sizeof why, "the source is mapped elsewhere"); }
         else if (!map_source_backed(src, size)) {
             result = 0xD401; void dm_ue_heap_why(uint64_t a, uint64_t n, char *buf, size_t len);   // hle_uemalloc.c
@@ -808,10 +992,19 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         uint64_t ab = (uintptr_t)g_alias, ae = ab + g_alias_cap, rb = 0, rn = 0;
         int mapped = 0, in_alias = addr >= ab && addr < ae;
         if (in_alias) alias_query(addr, &rb, &rn, &mapped);
-        if (a >= g_heap && a < g_heap + g_heap_cur) { base=(uint64_t)g_heap; size=g_heap_cur; state=5/*Heap*/; perm=3; }
+        if (jit_query(addr, &base, &size, &state, &perm)) { /* exact code-memory view */ }
+        else if (a >= g_heap && a < g_heap + g_heap_cur) { base=(uint64_t)g_heap; size=g_heap_cur; state=5/*Heap*/; perm=3; }
         else if ((k = map_find(addr, 1))) { base=g_map[k-1].base; size=g_map[k-1].size; state=g_map[k-1].state; perm=3; }
         else if ((k = pmap_find(addr, 1))) { base=g_pmap[k-1].dst; size=g_pmap[k-1].size; state=0x0F/*SharedCode*/; perm=3; }   // PEANUTS: a view of code
         else if (in_alias && mapped) { base=rb; size=rn; state=5; perm=3; }
+        else if (g_jit_near && addr >= (uintptr_t)g_jit_near && addr - (uintptr_t)g_jit_near < DM_HOOK_JIT_NEAR_SIZE) {
+            uint64_t lo = (uintptr_t)g_jit_near, hi = lo + DM_HOOK_JIT_NEAR_SIZE;
+            for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src) {
+                if (g_jit[i].rw) span_edge(addr, &lo, &hi, g_jit[i].rw, g_jit[i].size);
+                if (g_jit[i].rx) span_edge(addr, &lo, &hi, g_jit[i].rx, g_jit[i].size);
+            }
+            base=lo; size=hi-lo; state=0; perm=0;
+        }
         else if (a >= g_as && a < g_as + g_reserve) {   // free: up to the adjacent mapping/heap boundary
             uint64_t lo = (uint64_t)g_as, hi = (uint64_t)g_as + g_reserve;
             if (a >= g_heap) lo = (uint64_t)g_heap + g_heap_cur;
@@ -830,6 +1023,10 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             }
             for (int i = 0; i < g_nmap; i++) span_edge(addr, &lo, &hi, g_map[i].base, g_map[i].size);
             for (int i = 0; i < g_npmap; i++) span_edge(addr, &lo, &hi, g_pmap[i].dst, g_pmap[i].size);   // PEANUTS
+            for (int i = 0; i < MAX_JIT; ++i) if (g_jit[i].src) {
+                if (g_jit[i].rw) span_edge(addr, &lo, &hi, g_jit[i].rw, g_jit[i].size);
+                if (g_jit[i].rx) span_edge(addr, &lo, &hi, g_jit[i].rx, g_jit[i].size);
+            }
             base=lo; size=hi-lo; state=0; perm=0; }
         else if (g_rtld && a >= g_rtld && a < g_rtld + 3 * RTLD_PAGE) {   // PEANUTS: the stand-in rtld (loader.c rtld_standin): Code+RX, Code+R, CodeData+RW, as a module
             k = (int)((a - g_rtld) / RTLD_PAGE); base = (uint64_t)(uintptr_t)g_rtld + (uint64_t)k * RTLD_PAGE; size = RTLD_PAGE;
@@ -999,6 +1196,7 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
+        case I_InitProcIdRange: if (g_hook_pack) { regs[0] = 0xf001; return 0; } break; // obsolete on modern Horizon; libnx version probe
         case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)

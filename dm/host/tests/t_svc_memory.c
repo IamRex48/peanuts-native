@@ -609,6 +609,45 @@ static void hook_run(void) {
     char p[300]; snprintf(p, sizeof p, "%s/main.changed.tsv", hook_dir); unlink(p);
     snprintf(p, sizeof p, "%s/main.orig.bin", hook_dir); unlink(p); rmdir(hook_dir);
 }
+
+static void skyline_jit_run(void) {
+    const uint64_t PG = 0x4000, H = 0xFFFF8001;
+    uintptr_t src = alias + 0x10000;
+    uintptr_t rw = (uintptr_t)g_as + 0x200000, rx = rw + PG;
+    g_hook_pack = 1;
+    assert(!pages(1, src, PG));
+    memset((void *)src, 0x42, PG);
+    uint64_t r[31] = {0, src, PG};
+    svc_dispatch(0x4b, r, 0);
+    assert(!r[0] && r[1]);
+    uint64_t handle = r[1];
+    assert(call4(0x4c, handle, UINT32_MAX, 0, PG) == 0xF001);
+    assert(pages(0, src, PG) == BAD);
+    assert(call4(0x4b, 0, src, PG, 0) == BAD); // same source cannot be borrowed twice
+    uint64_t map[31] = {handle, 0, rw, PG, 3};
+    svc_dispatch(0x4c, map, 0); assert(!map[0]);
+    uint64_t maprx[31] = {handle, 1, rx, PG, 5};
+    svc_dispatch(0x4c, maprx, 0); assert(!maprx[0]);
+    expect(rw, rw, PG, 0x15, 0, 3);
+    expect(rx, rx, PG, 0x14, 0, 5);
+    assert(*(uint8_t *)rx == 0x42);
+    *(uint8_t *)rw = 0x71; assert(*(uint8_t *)rx == 0x71);
+    assert(call4(0x4c, handle, 2, rw, PG) == 0);
+    assert(call4(0x4c, handle, 3, rx, PG) == 0);
+    assert(call(0x16, handle, 0, 0) == 0);
+    assert(*(uint8_t *)src == 0x71);
+    assert(call4(0x4c, handle, 0, rw, PG) == 0xE401);
+    // Skyline's alternate JitType_CodeMemory path.
+    assert(!call4(0x77, H, rx, src, PG));
+    expect(rx, rx, PG, 8, 0, 0);
+    assert(call4(0x73, H, rx, PG, 7) == 0xD801);
+    assert(!call4(0x73, H, rx, PG, 5));
+    expect(rx, rx, PG, 8, 0, 5);
+    assert(*(uint8_t *)rx == 0x71);
+    assert(!call4(0x78, H, rx, src, PG));
+    assert(!pages(0, src, PG));
+    g_hook_pack = 0;
+}
 // PEANUTS end
 // Host reads of guest storage (dm_guest_read_mapped, the Vulkan replay's uploads): a page whose bitmap bit still says mapped but that is already inaccessible (the guest unmapping
 // it during the copy: Mario Kart World 1.8.0 docked, SEGV_ACCERR on vk-replay) reads as zeros without a fault, and after Unmap the pages read as zeros from the bitmap
@@ -673,7 +712,7 @@ int main(int argc, char **argv) {
     for (unsigned i = 0; i < 8; ++i) { assert(!pthread_join(threads[i], NULL)); assert(addresses[i] == addresses[0]); }
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
     lazy_commit(); alias_lifecycle(); ownership(); module_sources(); module_back_patch(); failures(); release_fallback(); concurrency(); fragmented_queries();
-    guest_helper(); read_mapped_race(); hook_run();   // PEANUTS: hook_run
+    guest_helper(); read_mapped_race(); hook_run(); skyline_jit_run();   // PEANUTS: hook_run
     if (!DM_GAME_MEM_MAP_LIMIT) metadata_limit();
     else { reported_lower(); switch_pool(); }
 #ifdef TEST_REAL_DIRTY
